@@ -1,8 +1,10 @@
 import os
 import logging
+import re
 from dotenv import load_dotenv
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
+from slack_sdk.models.messages.chunk import TaskUpdateChunk
 from factories.component_factory import ComponentFactory
 
 load_dotenv()
@@ -24,7 +26,7 @@ generation_service = factory.get_generation_service()
 session_memory = {}
 
 @app.event("app_mention")
-def handle_app_mention_events(body, say):
+def handle_app_mention_events(body, say, client):
     """Listens for @OracleBot in Slack channels."""
     event = body.get("event", {})
     user_query = event.get("text", "").strip()
@@ -33,18 +35,50 @@ def handle_app_mention_events(body, say):
 
     logger.info(f"Received query: {user_query}")
 
-    # Remove the bot mention (e.g., "<@U12345> how do I...") from the text
-    if ">" in user_query:
-        user_query = user_query.split(">", 1)[1].strip()
+    # Remove any Slack mention tokens like "<@U12345>" from the text
+    user_query = re.sub(r"<@[^>]+>", "", user_query).strip()
+
+    # If the message only contained the mention (e.g., "@bot"), prompt the user
+    if not user_query:
+        say(text="Hello! What would you like me to search for?", thread_ts=thread_ts)
+        return
 
     # Get or create chat history for this thread
     if thread_ts not in session_memory:
         session_memory[thread_ts] = []
     chat_history = session_memory[thread_ts]
 
-    # Process through RAG Pipeline
+    # Start a streaming conversation so the bot can think out loud
+    streamer = client.chat_stream(
+        channel=channel_id,
+        thread_ts=thread_ts,
+        recipient_team_id=event.get("team"),
+        recipient_user_id=event.get("user"),
+    )
+
     try:
+        streamer.append(chunks=[
+            TaskUpdateChunk(
+                id="search",
+                title="Searching knowledge base...",
+                status="in_progress",
+            )
+        ])
+
         retrieved_docs = retrieval_service.retrieve(user_query)
+
+        streamer.append(chunks=[
+            TaskUpdateChunk(
+                id="search",
+                title="Searching knowledge base...",
+                status="complete",
+            ),
+            TaskUpdateChunk(
+                id="draft",
+                title="Drafting answer...",
+                status="in_progress",
+            )
+        ])
         
         response = generation_service.answer_query(
             query=user_query, 
@@ -52,19 +86,27 @@ def handle_app_mention_events(body, say):
             chat_history=chat_history
         )
 
+        streamer.append(chunks=[
+            TaskUpdateChunk(
+                id="draft",
+                title="Drafting answer...",
+                status="complete",
+            )
+        ])
+        streamer.append(markdown_text=response)
+        streamer.stop()
+
         # Update memory
         chat_history.append({"role": "user", "content": user_query})
         chat_history.append({"role": "assistant", "content": response})
 
-        # Post answer back to Slack
-        say(text=response, thread_ts=thread_ts)
-        
     except Exception as e:
         logger.error(f"Failed to generate response: {e}")
-        say(text="I encountered an error while consulting the archives.", thread_ts=thread_ts)
+        streamer.append(markdown_text="I encountered an error while consulting the archives.")
+        streamer.stop()
 
 @app.event("message")
-def handle_direct_messages(body, say):
+def handle_direct_messages(body, say, client):
     """Listens for direct 1-on-1 messages to the bot in its App tab."""
     event = body.get("event", {})
     channel_type = event.get("channel_type")
@@ -78,8 +120,8 @@ def handle_direct_messages(body, say):
         logger.info(f"Received DM query: {user_query}")
 
         # --- FIX 1: Proper Threading ---
-        # Only use thread_ts if the user actually clicked "Reply in thread" in the DM
-        thread_ts = event.get("thread_ts")
+        # Use the thread_ts if present, otherwise fall back to the message's event_ts for DMs
+        thread_ts = event.get("thread_ts") or event.get("event_ts") or event.get("ts")
 
         # --- FIX 2: Handle Greetings & Small Talk ---
         small_talk = ["hi", "hello", "hey", "help", "morning", "ping"]
@@ -107,32 +149,70 @@ def handle_direct_messages(body, say):
             session_memory[session_key] = []
         chat_history = session_memory[session_key]
 
+        streamer = None
         try:
+            # Start thinking-out-loud for DMs too
+            streamer = client.chat_stream(
+                channel=event.get("channel"),
+                thread_ts=thread_ts,
+                recipient_team_id=event.get("team"),
+                recipient_user_id=event.get("user"),
+            )
+            streamer.append(chunks=[
+                TaskUpdateChunk(
+                    id="search",
+                    title="Searching knowledge base...",
+                    status="in_progress",
+                )
+            ])
+
             retrieved_docs = retrieval_service.retrieve(user_query)
-            
+
+            streamer.append(chunks=[
+                TaskUpdateChunk(
+                    id="search",
+                    title="Searching knowledge base...",
+                    status="complete",
+                ),
+                TaskUpdateChunk(
+                    id="draft",
+                    title="Drafting answer...",
+                    status="in_progress",
+                )
+            ])
+
             response = generation_service.answer_query(
                 query=user_query, 
                 context=retrieved_docs, 
                 chat_history=chat_history
             )
 
+            streamer.append(chunks=[
+                TaskUpdateChunk(
+                    id="draft",
+                    title="Drafting answer...",
+                    status="complete",
+                )
+            ])
+
+            streamer.append(markdown_text=response)
+            streamer.stop()
+
             # Update memory
             chat_history.append({"role": "user", "content": user_query})
             chat_history.append({"role": "assistant", "content": response})
 
-            # Send response properly
-            if thread_ts:
-                say(text=response, thread_ts=thread_ts)
-            else:
-                say(text=response)
-            
         except Exception as e:
             logger.error(f"Failed to generate response in DM: {e}")
-            error_msg = "I encountered an error while consulting the archives."
-            if thread_ts:
-                say(text=error_msg, thread_ts=thread_ts)
+            if streamer is not None:
+                streamer.append(markdown_text="I encountered an error while consulting the archives.")
+                streamer.stop()
             else:
-                say(text=error_msg)
+                error_msg = "I encountered an error while consulting the archives."
+                if thread_ts:
+                    say(text=error_msg, thread_ts=thread_ts)
+                else:
+                    say(text=error_msg)
 
 if __name__ == "__main__":
     print("⚡️ Oracle Bot is waking up...")
